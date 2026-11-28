@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use crate::bytes::{text, u16le};
 use crate::chips::{Chip, GameBoy};
 use crate::cpu::Bus;
-use crate::nsf::{ending, log_score, mix, pick_track, retime, MAX_SECS};
+use crate::nsf::{ending, log_score, mix, pick_track, retime, Frames, MAX_SECS};
 use crate::score::Score;
 use crate::sm83::Sm83;
 use crate::vgm::{Log, Write};
@@ -82,6 +82,8 @@ struct Gb {
     line: u64,
     writes: Vec<Write>,
     sig: u64,
+    /// Each frame's sound registers, for `Frames::fuzzy_repeat`.
+    frames: Frames,
 }
 
 /// What reads of the APU's registers ($FF10-$FF26) give back: the write-only bits read as 1.
@@ -93,6 +95,7 @@ const READ_MASK: [u8; 0x17] = [
 impl Gb {
     fn log(&mut self, cycle: u64, reg: u8, val: u8) {
         self.sig = mix(mix(self.sig, reg as u64), val as u64);
+        self.frames.set(reg as usize, val);
         self.writes.push(Write::reg((cycle as f64 / self.clock * 44100.0).round() as u64, 0, 0, reg, val));
     }
     fn banked(&self, a: u16) -> u8 { self.rom[(self.bank * 0x4000 + (a as usize - 0x4000)) & (self.rom.len() - 1)] }
@@ -156,6 +159,10 @@ fn call(cpu: &mut Sm83, gb: &mut Gb, addr: u16, budget: u64) -> bool {
     done
 }
 
+/// The Game Boy's output high-pass as players have it (libgme's handheld setting: one pole, -3 dB at 110 Hz), as
+/// SiON's `hf` biquad (see `nsf::NES_HP`).
+const GB_HP: &str = "hf19,5.2";
+
 /// `track`: which song of the file (from 1; default: the file's own first song).
 pub fn to_score(data: &[u8], exact_rate: bool, track: Option<usize>) -> Result<(Score, Vec<String>), String> {
     let f = parse(data)?;
@@ -169,6 +176,8 @@ pub fn to_score(data: &[u8], exact_rate: bool, track: Option<usize>) -> Result<(
     let mut gb = Gb {
         rom: f.rom, bank: 1, vram: vec![0; 0x2000], ram: vec![0; 0x4000], io: [0; 0x100], vram_used: false, cart_used: false,
         clock, now: 0, line: if double { 912 } else { 456 }, writes: vec![], sig: 0,
+        // (The channels' registers NR10-14, NR21-24, NR30-34, NR41-44; the volume and panning; the wave.)
+        frames: Frames::new(0x30, vec![(0, 5), (5, 10), (10, 15), (15, 20), (20, 23), (0x20, 0x30)]),
     };
     (gb.io[6], gb.io[7]) = (f.tma, f.tac);
     // PLAY's period (seconds): the timer's when the header asks for it (at the rate TAC and TMA set now: drivers
@@ -205,13 +214,14 @@ pub fn to_score(data: &[u8], exact_rate: bool, track: Option<usize>) -> Result<(
         gb.sig = 0;
         if !call(&mut cpu, &mut gb, f.play, (clock * p0) as u64 * 4) { late += 1 }
         sig.push(gb.sig);
+        gb.frames.snap();
         let p = period(&gb);
         steady &= p == p0;
         t += p;
     }
     if late > 0 { warnings.push(format!("the PLAY routine did not return within 4 frames {late} times")) }
     let frames = starts.len();
-    let (end_frame, lp) = ending(&sig, exact_loop, (1.0 / p0) as usize, false, &mut warnings);
+    let (end_frame, lp) = ending(&sig, &gb.frames, exact_loop, (1.0 / p0) as usize, None, &mut warnings);
     let end = ((if end_frame < frames { starts[end_frame] as f64 } else { t * clock }) / clock * 44100.0) as u64;
     let loop_at = lp.map(|j| (starts[j] as f64 / clock * 44100.0).round() as u64);
 
@@ -221,7 +231,7 @@ pub fn to_score(data: &[u8], exact_rate: bool, track: Option<usize>) -> Result<(
     // (A driver that changes its timer's rate has no one frame length: the frames are found from the writes.)
     let (mut period, phase) = if steady { (Some(44100.0 * p0), Some(0.0)) } else { (None, None) };
     let (end, loop_at) = if exact_rate { (end, loop_at) } else { retime(&mut writes, end, loop_at, &mut period) };
-    let log = Log { chips, level: vec![1.0], writes, blocks: vec![], end, loop_at, period, phase, dac: None, shelf: false };
+    let log = Log { chips, level: vec![1.0], writes, blocks: vec![], end, loop_at, period, phase, dac: None, master: vec![GB_HP] };
     let (mut score, w) = log_score(log, warnings, song)?;
     if score.title.is_empty() {
         score.title = if f.author.is_empty() { f.title } else { format!("{} ({})", f.title, f.author) };

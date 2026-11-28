@@ -54,6 +54,22 @@ fn frame(st: &mut Stream, instr: &str, pitch: f32, amp: f32, pan: i32, trig: boo
     (amp > 0.0 && pitch.is_finite()).then(|| Frame { pitch: pitch.clamp(0.0, 119.0), amp, tone: st.tone(instr, CUT, false), pan, trig, pos: 0.0, lfo: (0, 0), rel: false })
 }
 
+/// What the Game Boy's noise at `rate` (register steps a second; `short`: the 7-bit register) needs, on top of
+/// `noise_level`, to be as loud as players have it: measured in libgme against SiON at the rates of divisor 0,
+/// shifts 0-13 (524288 Hz down to 64 Hz), in between by the logarithm of the rate. (Below about 820 Hz SiON's noise
+/// can't go slower and the player's high-pass takes most of the chip's: only the level can follow.)
+fn gb_noise_band(rate: f64, short: bool) -> f32 {
+    const DB: [[f32; 14]; 2] = [
+        [-0.7, -0.7, -0.6, -0.4, 0.4, 1.6, 1.8, 1.9, 2.0, 2.0, 0.9, -1.4, -4.4, -8.2],
+        [-1.4, -0.9, -0.7, -0.5, 0.5, 1.6, 1.8, 1.9, 2.0, 2.0, 1.1, -0.9, -3.7, -6.5],
+    ];
+    let x = (19.0 - rate.max(1.0).log2()).clamp(0.0, 13.0);
+    let (i, f) = (x.floor() as usize, (x - x.floor()) as f32);
+    let t = &DB[short as usize];
+    let db = t[i] + (t[(i + 1).min(13)] - t[i]) * f;
+    10f32.powf(db / 20.0)
+}
+
 /// Audible frequency range for tones; outside it a channel is treated as silent (drivers park unused
 /// channels at extreme periods, or play samples by writing volumes).
 fn audible(hz: f64) -> bool { (16.0..=16000.0).contains(&hz) }
@@ -408,7 +424,15 @@ impl Chip for NesApu {
         let (rc, re) = (self.r[12], self.r[14]);
         let v = if rc & 0x10 != 0 { rc & 15 } else { self.env[2].2 };
         let instr = if re & 0x80 != 0 { "%1@10" } else { "%1@9" };
-        out.push(if self.len[3] > 0 { frame(st, instr, (48 + (re & 15)) as f32, v as f32 / 15.0 * 0.66, 0, false) } else { None });
+        // (Its level as heard: the faster periods shift the register far above the audio band, which the player's
+        // band-limited output leaves out, as the console's filters do. Measured in libgme against SiON's noise, which
+        // has all of its power in band at every rate: dB per period, long and short mode, from period 10.)
+        const BAND: [[f32; 16]; 2] = [
+            [-12.6, -9.6, -6.65, -3.85, -1.55, -0.75, -0.45, -0.31, -0.21, -0.11, 0.0, 0.06, 0.14, 0.15, 0.12, 0.0],
+            [-15.6, -12.2, -9.0, -5.9, -1.97, -0.93, -0.56, -0.39, -0.24, -0.14, 0.0, 0.08, 0.16, 0.18, 0.24, 0.29],
+        ];
+        let band = 10f32.powf(BAND[(re >> 7) as usize][re as usize & 15] / 20.0);
+        out.push(if self.len[3] > 0 { frame(st, instr, (48 + (re & 15)) as f32, v as f32 / 15.0 * 0.66 * band, 0, false) } else { None });
         self.trig = [false; 4];
     }
     fn warnings(&self) -> Vec<String> {
@@ -609,7 +633,7 @@ impl Chip for GameBoy {
         let div = if r43 & 7 == 0 { 0.5 } else { (r43 & 7) as f64 };
         let rate = 524288.0 / div / (2u32 << (r43 >> 4)) as f64;
         let instr = if r43 & 8 != 0 { "%2@5" } else { "%2@1" };
-        let amp = self.env[2].0 as f32 / 15.0 * master * noise_level(rate);
+        let amp = self.env[2].0 as f32 / 15.0 * master * noise_level(rate) * gb_noise_band(rate, r43 & 8 != 0);
         out.push(pan(3).filter(|_| self.on[3]).and_then(|p| frame(st, instr, noise_key(rate), amp, p, self.trig[3])));
         self.trig = [false; 4];
     }

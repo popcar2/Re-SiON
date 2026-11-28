@@ -1243,3 +1243,23 @@ fn s98_opna_adpcm_from_memory_writes() {
 }
 
 
+
+/// A four-bar phrase heard three times, with other bars between (P X P Y P), is one macro of four lines, not four
+/// macros of a bar each: and the result still sounds like the plain conversion.
+#[test]
+fn repeated_phrase_is_one_macro() {
+    let tone = |b: &mut Vec<u8>, hz: f64| { let n = (3579545.0 / (32.0 * hz)).round() as u32; b.extend([0x50, 0x80 | (n & 15) as u8, 0x50, (n >> 4) as u8 & 0x3f]) };
+    let bar = |b: &mut Vec<u8>, k: usize| for i in 0..16 {
+        tone(b, SCALE[(i * (k + 1) + k) % 5] * if (i + k) % 3 == 0 { 2.0 } else { 1.0 });
+        b.extend([0x50, 0x90]);
+        frames(b, 5);
+        b.extend([0x50, 0x9f]);
+        frames(b, 1);
+    };
+    let mut b = vec![];
+    for part in [[0, 1, 2, 3].as_slice(), &[4], &[0, 1, 2, 3], &[5], &[0, 1, 2, 3]] { for &k in part { bar(&mut b, k) } }
+    let out = check(&vgm(&[(0x0c, 3579545)], &b));
+    // (A macro whose body runs over more than one line: `#A=...\n...;`.)
+    let multi = out.mml.split("\n#").filter_map(|d| d.split_once('=')).filter(|(n, _)| n.len() == 1).any(|(_, body)| body.split(';').next().is_some_and(|x| x.contains('\n')));
+    assert!(multi, "the phrase should be one macro:\n{}", out.mml);
+}

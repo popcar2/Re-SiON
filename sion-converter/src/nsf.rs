@@ -33,6 +33,12 @@ const NTSC: u8 = 0;
 const PAL: u8 = 1;
 const DENDY: u8 = 2;
 
+/// The NES's output high-pass as players have it (libgme: a one-pole filter, -3 dB at 55 Hz, as Blip_Buffer
+/// rounds its 80 Hz "bass" setting), as SiON's `hf` biquad: its width makes it a first-order slope, within 0.05 dB
+/// of that from 30 Hz up. (SiON's DPCM channel has a 60 Hz one of its own, so DPCM gets both, as a console's
+/// output filters act on all channels: 1 dB more at 100 Hz than libgme.)
+pub(crate) const NES_HP: &str = "hf18,3.7";
+
 /// How long to play an NSF that neither loops nor says how long it is.
 pub(crate) const MAX_SECS: f64 = 600.0;
 
@@ -170,6 +176,8 @@ struct Nes {
     /// How finely the IRQ sources' timing counts in the state (CPU cycles: 1/64 of a frame), so a source that
     /// drifts a few cycles a loop against the frames doesn't keep it from coming round.
     quantum: u64,
+    /// Each frame's sound registers, for `fuzzy_repeat`.
+    frames: Frames,
 }
 
 /// NSF2 IRQ sources: the player's cycle timer ($401B-$401D), the APU frame counter and the DMC.
@@ -231,6 +239,7 @@ impl Nes {
     }
     fn log(&mut self, cycle: u64, chip: usize, reg: u8, val: u8) {
         self.sig = mix(mix(self.sig, (chip as u64) << 8 | reg as u64), val as u64);
+        if reg < 32 { self.frames.set(chip * 32 + reg as usize, val) }
         self.writes.push(Write::reg((cycle as f64 / self.clock * 44100.0).round() as u64, chip, 0, reg, val));
     }
     /// The IRQ line, at cycle `now`.
@@ -454,16 +463,96 @@ pub(crate) fn repeat(sig: &[u64], min: usize) -> Option<(usize, usize)> {
     best
 }
 
+/// Each frame's sound registers (as they are at the frame's end), hashed per group of them (a channel's), for
+/// finding a loop the writes never repeat exactly.
+pub(crate) struct Frames {
+    regs: Vec<u8>,
+    groups: Vec<(usize, usize)>,
+    /// `groups.len()` hashes a frame.
+    states: Vec<u64>,
+}
+
+impl Frames {
+    pub(crate) fn new(regs: usize, groups: Vec<(usize, usize)>) -> Frames { Frames { regs: vec![0; regs], groups, states: vec![] } }
+    pub(crate) fn set(&mut self, reg: usize, v: u8) { if let Some(r) = self.regs.get_mut(reg) { *r = v } }
+    /// The frame has ended.
+    pub(crate) fn snap(&mut self) {
+        for &(a, b) in &self.groups { self.states.push(self.regs[a..b].iter().fold(0, |h, &v| mix(h, v as u64))) }
+    }
+
+    /// Where the music loops when the driver's writes never repeat exactly: a tempo that counts in fractions of a
+    /// frame plays each time round a frame early or late here and there, so the loop's notes come back a frame
+    /// apart (and the writes would only repeat after many times round, longer than the song is played for).
+    /// Each channel compared on its own, a frame matching any of the three around it one period earlier: the
+    /// best period (whose channels match best, on average over the later half of the frames, at least 95%), or the
+    /// shortest whole fraction of it that matches at least 93% and within 4% of it; at least `min` frames long.
+    /// (Start, period), like `repeat`.
+    pub(crate) fn fuzzy_repeat(&self, min: usize) -> Option<(usize, usize)> {
+        let g = self.groups.len();
+        let n = if g == 0 { 0 } else { self.states.len() / g };
+        let min = min.max(2);
+        if n < 6 * min { return None }
+        let h = n / 2;
+        let at = |f: usize, c: usize| self.states[f * g + c];
+        // (Only the channels that play in the later half: the others would always match.)
+        let live: Vec<usize> = (0..g).filter(|&c| (h..n).any(|f| at(f, c) != at(h, c))).collect();
+        if live.is_empty() { return None }
+        let same = |f: usize, e: usize, c: usize| { let v = at(f, c); v == at(e, c) || v == at(e - 1, c) || v == at(e + 1, c) };
+        // (Every 4th frame of the later half: as good an estimate, a quarter of the work.)
+        let probe: Vec<usize> = (h..n - 1).step_by(4).collect();
+        let top = h - 2;
+        // (A period with more than 7% of its points not matching can't be taken, so it scores 0 as soon as it has
+        // that many.)
+        let total = live.len() * probe.len();
+        let score = |p: usize| {
+            let mut misses = 0;
+            for &f in &probe { for &c in &live { if !same(f, f - p, c) { misses += 1; if misses * 100 > 7 * total { return 0.0 } } } }
+            (total - misses) as f64 / total as f64
+        };
+        let scores: Vec<f64> = (min..=top).map(score).collect();
+        let (kb, best) = scores.iter().copied().enumerate().fold((0, 0.0), |a, (k, s)| if s > a.1 { (k, s) } else { a });
+        if best < 0.95 { return None }
+        // (Round the best period, a few times round the loop also bring the late and early frames back in step, so
+        // the loop itself is the shortest whole fraction of it that matches nearly as well.)
+        let big = min + kb;
+        let p = (1..=big / min).rev().find_map(|d| {
+            let q = (big as f64 / d as f64).round() as usize;
+            let (lo, hi) = (q.saturating_sub(2).max(min), (q + 2).min(top));
+            let k = (lo..=hi).max_by(|&a, &b| scores[a - min].total_cmp(&scores[b - min]))?;
+            (scores[k - min] >= (best - 0.04).max(0.93)).then_some(k)
+        })?;
+        // The loop starts at the first frame from which a period's worth of frames has hardly any (1%) that don't
+        // match (fewer than half the channels), at its first frame that does match, moved back over the frames
+        // before it that match on every channel.
+        let q: Vec<f64> = (1..n - p - 1).map(|f| live.iter().filter(|&&c| same(f + p, f, c)).count() as f64 / live.len() as f64).collect();
+        let bad = |f: usize| (q[f] < 0.5) as usize;
+        let mut count: usize = (0..p.min(q.len())).map(bad).sum();
+        let mut j = None;
+        for f in 0..q.len().saturating_sub(p) {
+            if count * 100 <= p { j = Some(f); break }
+            count = count + bad(f + p) - bad(f);
+        }
+        let mut j = j?;
+        while j < q.len() && q[j] < 0.5 { j += 1 }
+        while j > 0 && q[j - 1] >= 1.0 { j -= 1 }
+        // (q[i] is frame i + 1.)
+        let j = j + 1;
+        (j + 2 * p <= n).then_some((j, p))
+    }
+}
+
 /// Where a played song ends (a frame) and where it loops, from each frame's writes (`sig`, hashes) and where
 /// the machine's state first came round (`exact`: from frame j it is the same at frame k):
 /// - A state that comes round loops there, unless every frame of the loop writes the same (the song has stopped,
 ///   or holds its last chord: it ends). The state can come round only after many times through the music (a
 ///   counter the music doesn't hear): when the writes repeat with a period that divides the state's, from no
 ///   later, that loop is exact too.
-/// - Otherwise the writes repeating to the end, at least twice, with a loop of at least `min` frames; or the same
-///   writes every frame to the end, for `min` frames or more (it ends); or the frames played (`given`: as long
-///   as the file says the track is, otherwise with a note).
-pub(crate) fn ending(sig: &[u64], exact: Option<(usize, usize)>, min: usize, given: bool, warnings: &mut Vec<String>) -> (usize, Option<usize>) {
+/// - Otherwise the writes repeating to the end, at least twice, with a loop of at least `min` frames (or, failing
+///   that, the channels' registers nearly repeating: `Frames::fuzzy_repeat`); or the same
+///   writes every frame to the end, for `min` frames or more (it ends); or the frames played (or `given` frames,
+///   as long as the file says the track is: no more, even when the music has come to rest later; otherwise with a
+///   note).
+pub(crate) fn ending(sig: &[u64], regs: &Frames, exact: Option<(usize, usize)>, min: usize, given: Option<usize>, warnings: &mut Vec<String>) -> (usize, Option<usize>) {
     let frames = sig.len();
     match exact {
         Some((j, k)) if sig[j..k].iter().all(|&h| h == sig[j]) => (k, None),
@@ -471,11 +560,13 @@ pub(crate) fn ending(sig: &[u64], exact: Option<(usize, usize)>, min: usize, giv
             Some((i, p)) if p < k - j && (k - j) % p == 0 && i <= j => (i + p, Some(i)),
             _ => (k, Some(j)),
         },
-        None => match (repeat(sig, min), sig.iter().rposition(|&h| Some(&h) != sig.last()).map_or(0, |i| i + 1)) {
+        None => match (repeat(sig, min).or_else(|| regs.fuzzy_repeat(min)), sig.iter().rposition(|&h| Some(&h) != sig.last()).map_or(0, |i| i + 1)) {
             (Some((j, p)), still) if j < still => (j + p, Some(j)),
-            (_, still) if frames - still >= min => (still + 1, None),
-            _ if given => (frames, None),
-            _ => { warnings.push(format!("no loop found in the first {} minutes: converted that much", MAX_SECS / 60.0)); (frames, None) }
+            (_, still) if frames - still >= min => ((still + 1).min(given.unwrap_or(usize::MAX)), None),
+            _ => match given {
+                Some(g) => (g.min(frames), None),
+                None => { warnings.push(format!("no loop found in the first {} minutes: converted that much", MAX_SECS / 60.0)); (frames, None) }
+            },
         },
     }
 }
@@ -546,6 +637,8 @@ pub fn to_score(data: &[u8], exact: bool, exact_rate: bool, track: Option<usize>
         ram: [0; 0x800], mem: vec![0; 0x10000 - 0x5c00], rom: None, chips: f.chips, mul: (0xff, 0xff), n163: ([0; 128], 0), ay_reg: 0, dmc: (0, 0), clock,
         mmc5, vrc6, ay, writes: vec![], blocks: vec![], sent: HashMap::new(), sig: 0, used: 0, mmc5_pcm: false,
         overlay: nsf2, vector: [0; 2], irqs: None, now: 0, quantum: (clock * us / 1e6 / 64.0).max(1.0) as u64,
+        // (Each chip's channels: 4 registers each, the APU's and the VRC6's, the 5B's in fours too.)
+        frames: Frames::new(chips.len() * 32, (0..chips.len() * 8).map(|g| (g * 4, g * 4 + 4)).collect()),
     };
     if f.flags & IRQ != 0 {
         // (The frame counter's 4-step sequence: 29830 CPU cycles, 33254 on a PAL console.)
@@ -588,7 +681,8 @@ pub fn to_score(data: &[u8], exact: bool, exact_rate: bool, track: Option<usize>
     // PLAY once per period, until the machine's state repeats (the song loops) or the time runs out.
     let period = clock * us / 1e6;
     let given = f.times.get(song).filter(|&&t| t > 0).map(|&t| (t + f.fades.get(song).copied().unwrap_or(0).max(0)) as f64 / 1000.0);
-    let max = (given.unwrap_or(MAX_SECS) * 1e6 / us).ceil() as usize;
+    // (Played on past the file's track time, so that a loop coming round later is still found.)
+    let max = (given.unwrap_or(0.0).max(MAX_SECS) * 1e6 / us).ceil() as usize;
     // (Frames on a grid from time 0: the first after INIT has returned.)
     let t0 = ((cpu.cycles as f64 / period).ceil() * period) as u64;
     // (A frame's writes: from its PLAY to the next frame's, IRQs and a running INIT included.)
@@ -597,7 +691,7 @@ pub fn to_score(data: &[u8], exact: bool, exact_rate: bool, track: Option<usize>
     let at = |k: usize| (t0 as f64 + k as f64 * period).round() as u64;
     for k in 0..max {
         run(&mut cpu, &mut nes, at(k), &mut jams);
-        if k > 0 { sig.push(nes.sig) }
+        if k > 0 { sig.push(nes.sig); nes.frames.snap() }
         nes.now = cpu.cycles;
         if let Some(j) = seen.insert(nes.state(&cpu, nsf2), k) { exact_loop = Some((j, k)); break }
         starts.push(cpu.cycles);
@@ -610,11 +704,12 @@ pub fn to_score(data: &[u8], exact: bool, exact_rate: bool, track: Option<usize>
         };
         if !done { late += 1 }
     }
-    if sig.len() < starts.len() { run(&mut cpu, &mut nes, at(starts.len()), &mut jams); sig.push(nes.sig) }
+    if sig.len() < starts.len() { run(&mut cpu, &mut nes, at(starts.len()), &mut jams); sig.push(nes.sig); nes.frames.snap() }
     if late > 0 { warnings.push(format!("the PLAY routine did not return within 4 frames {late} times")) }
     if jams > 0 { warnings.push(format!("the CPU jammed {jams} times (an unknown instruction)")) }
     let frames = starts.len();
-    let (end_frame, lp) = ending(&sig, exact_loop, (1e6 / us) as usize, given.is_some(), &mut warnings);
+    let given_frames = given.map(|t| (t * 1e6 / us).ceil() as usize);
+    let (end_frame, lp) = ending(&sig, &nes.frames, exact_loop, (1e6 / us) as usize, given_frames, &mut warnings);
     // (The end rounded down, so it doesn't reach into another frame; the loop point is at a frame's start.)
     let end = ((if end_frame < frames { starts[end_frame] as f64 } else { t0 as f64 + frames as f64 * period }) / clock * 44100.0) as u64;
     let loop_at = lp.map(|j| (starts[j] as f64 / clock * 44100.0).round() as u64);
@@ -629,6 +724,6 @@ pub fn to_score(data: &[u8], exact: bool, exact_rate: bool, track: Option<usize>
     // (Without PLAY, the header's rate doesn't time the music: the driver's frames are found from the writes.)
     let (mut period, phase) = if play { (Some(44100.0 * us / 1e6), Some(0.0)) } else { (None, None) };
     let (end, loop_at) = if exact_rate { (end, loop_at) } else { retime(&mut writes, end, loop_at, &mut period) };
-    let log = Log { chips, level, writes, blocks: nes.blocks, end, loop_at, period, phase, dac: None, shelf: false };
+    let log = Log { chips, level, writes, blocks: nes.blocks, end, loop_at, period, phase, dac: None, master: vec![NES_HP] };
     log_score(log, warnings, song)
 }

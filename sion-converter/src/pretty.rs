@@ -161,7 +161,7 @@ impl Writer<'_> {
     /// starts partway into a note (slurred on from the section before); returned too for where it ends.
     /// The volume (`v`, `x`) is restated just before the first key-on: set where a note (or its release) is still
     /// sounding, it would set it there, where a volume table (`na`) has taken it elsewhere.
-    fn piece(&self, toks: &[Tok], st: &mut State, restate: &[&'static str], held: bool) -> (String, bool) {
+    fn piece(&self, toks: &[Tok], st: &mut State, restate: &[&'static str], held: bool, at_loop: bool) -> (String, bool) {
         // Commands before the first note or rest belong to the state restated at the start.
         let first = toks.iter().position(|t| !matches!(t, Tok::Cmd(_))).unwrap_or(toks.len());
         let mut head = String::new();
@@ -178,6 +178,9 @@ impl Writer<'_> {
         let mut lfo_reset = false;
         // (The volume waits for the first key-on, unless the line starts with one.)
         let keyon = !held && matches!(toks.get(first), Some(Tok::Note { .. }));
+        // (At the loop point, a volume the plain track sets there is written there: going back to it keys on the note
+        // held into it the first time through, which needs it, though the first time it is the volume already set.)
+        let here: Vec<&str> = if at_loop { toks[..first].iter().filter_map(|t| match t { Tok::Cmd(c) => kind(c), _ => None }).filter(|k| matches!(*k, "v" | "x")).collect() } else { vec![] };
         let mut later = String::new();
         for k in KINDS {
             let Some(c) = st.0.get(k) else { continue };
@@ -190,7 +193,7 @@ impl Writer<'_> {
             }
             // (A line of rests only needn't restate anything: the next line does.)
             else if changed { head += c }
-            else if restate.contains(&k) && sounds { if !keyon && matches!(k, "v" | "x") { later += c } else { head += c } }
+            else if restate.contains(&k) && sounds { if !keyon && matches!(k, "v" | "x") && !here.contains(&k) { later += c } else { head += c } }
         }
         head += &others;
         // Beat groups: (start tick within the piece, text), and the octave before and after each.
@@ -285,8 +288,221 @@ fn join(groups: &[(u64, String)]) -> String {
     s
 }
 
-/// A track's sections as (loop or single section) items: `[a b|c]n` = a b c a b.
-enum Item { One(usize), Loop { body: Vec<usize>, brk: Option<usize>, n: usize } }
+/// A track's sections as items: a single section, a loop of them (`[a b|c]n` = a b c a b), a macro, the loop point.
+#[derive(Clone)]
+enum Item { One(usize), Loop { body: Vec<Item>, brk: Option<usize>, n: usize }, Mac(usize), Dollar }
+
+impl Item {
+    /// What the item plays, as a number: equal for the same sections in the same order (sections by id: the same
+    /// text after the same tone).
+    fn key(&self) -> u64 {
+        // (splitmix64's finalizer: every bit of the kind and the number reaches every bit of the key.)
+        let mix = |mut z: u64| { z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9); z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb); z ^ (z >> 31) };
+        let h = |a: u64, b: u64| mix(a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b);
+        match self {
+            Item::One(i) => mix(1 << 60 | *i as u64),
+            Item::Mac(m) => mix(2 << 60 | *m as u64),
+            Item::Dollar => mix(3 << 60),
+            Item::Loop { body, brk, n } => body.iter().fold(mix(4 << 60 | (brk.map_or(0, |b| b as u64 + 1)) << 32 | *n as u64), |a, it| h(a, it.key())),
+        }
+    }
+}
+
+/// An item's lines (`txt`: a section's text, `name`: a macro's letter): a loop on one line when it is short.
+fn item_lines(it: &Item, txt: &dyn Fn(usize) -> String, name: &dyn Fn(usize) -> String) -> Vec<String> {
+    match it {
+        Item::One(i) => vec![txt(*i)],
+        Item::Mac(m) => vec![name(*m)],
+        Item::Dollar => vec!["$".into()],
+        Item::Loop { body, brk, n } => {
+            let parts: Vec<String> = body.iter().enumerate().map(|(k, b)| format!("{}{}", if *brk == Some(k) { "| " } else { "" }, item_lines(b, txt, name).join(" "))).collect();
+            let count = if *n == 2 { String::new() } else { n.to_string() };
+            let one = parts.join(" ");
+            if one.len() <= 72 { return vec![format!("[{one}]{count}")] }
+            let mut out = vec![format!("[{}", parts[0])];
+            for p in &parts[1..] { out.push(format!(" {p}")) }
+            out.push(format!("]{count}"));
+            out
+        }
+    }
+}
+
+/// Where a sequence of items is: the track's (or a macro's body, `Some(m)`), then the loops down to it.
+#[derive(Clone, PartialEq)]
+struct Place { mac: Option<usize>, path: Vec<usize> }
+
+/// The sequence at `p`, and the break of the loop it is the body of.
+fn at<'a>(seq: &'a mut Vec<Item>, defs: &'a mut [Vec<Item>], p: &Place) -> (&'a mut Vec<Item>, Option<usize>) {
+    let mut s = match p.mac { None => seq, Some(m) => &mut defs[m] };
+    let mut brk = None;
+    for &k in &p.path {
+        let Item::Loop { body, brk: b, .. } = &mut s[k] else { unreachable!() };
+        brk = *b;
+        s = body;
+    }
+    (s, brk)
+}
+
+/// Every sequence: the track's, each macro's body, and the loops' bodies in them.
+fn places(seq: &[Item], defs: &[Vec<Item>]) -> Vec<Place> {
+    fn walk(s: &[Item], p: Place, out: &mut Vec<Place>) {
+        out.push(p.clone());
+        for (k, it) in s.iter().enumerate() { if let Item::Loop { body, .. } = it { let mut q = p.clone(); q.path.push(k); walk(body, q, out) } }
+    }
+    let mut out = vec![];
+    walk(seq, Place { mac: None, path: vec![] }, &mut out);
+    for (m, d) in defs.iter().enumerate() { walk(d, Place { mac: Some(m), path: vec![] }, &mut out) }
+    out
+}
+
+/// The sections an item sequence plays, in order (`defs`: the macros' bodies).
+fn flatten(seq: &[Item], defs: &[Vec<Item>], out: &mut Vec<usize>) {
+    for it in seq {
+        match it {
+            Item::One(i) => out.push(*i),
+            Item::Mac(m) => flatten(&defs[*m], defs, out),
+            Item::Dollar => out.push(usize::MAX),
+            Item::Loop { body, brk, n } => {
+                for r in 0..*n { let upto = if r + 1 == *n { brk.unwrap_or(body.len()) } else { body.len() }; flatten(&body[..upto], defs, out) }
+            }
+        }
+    }
+}
+
+/// Each use of a macro in a sequence (its loops' bodies too, not the macros' bodies).
+fn each_mac(seq: &[Item], f: &mut impl FnMut(usize)) {
+    for it in seq { match it { Item::Mac(m) => f(*m), Item::Loop { body, .. } => each_mac(body, f), _ => {} } }
+}
+
+/// The macros a sequence uses directly.
+fn used(seq: &[Item], out: &mut Vec<usize>) { each_mac(seq, &mut |m| if !out.contains(&m) { out.push(m) }) }
+
+/// The order to define the macros the track uses in (each after those its body uses), and the letter of each:
+/// a letter is free again once every macro using it is defined and the track doesn't. None if that needs more
+/// than 26 letters at once.
+fn letters(seq: &[Item], defs: &[Vec<Item>]) -> Option<(Vec<usize>, Vec<char>)> {
+    let uses: Vec<Vec<usize>> = defs.iter().map(|d| { let mut u = vec![]; used(d, &mut u); u }).collect();
+    let mut top = vec![];
+    used(seq, &mut top);
+    let mut order = vec![];
+    fn visit(m: usize, uses: &[Vec<usize>], seen: &mut Vec<bool>, order: &mut Vec<usize>) {
+        if seen[m] { return }
+        seen[m] = true;
+        for &c in &uses[m] { visit(c, uses, seen, order) }
+        order.push(m);
+    }
+    let mut seen = vec![false; defs.len()];
+    for &m in &top { visit(m, &uses, &mut seen, &mut order) }
+    // (Each macro's last use: the last macro defined that uses it, or the track.)
+    let pos: HashMap<usize, usize> = order.iter().enumerate().map(|(k, &m)| (m, k)).collect();
+    let mut last = vec![0usize; defs.len()];
+    for &m in &order { for &c in &uses[m] { last[c] = last[c].max(pos[&m]) } }
+    for &m in &top { last[m] = usize::MAX }
+    let mut letter = vec![' '; defs.len()];
+    for (k, &m) in order.iter().enumerate() {
+        let taken: Vec<char> = order[..k].iter().filter(|&&o| last[o] >= k).map(|&o| letter[o]).collect();
+        letter[m] = ('A'..='Z').find(|c| !taken.contains(c))?;
+    }
+    Some((order, letter))
+}
+
+/// Repeated runs of items as macros, chosen one at a time by how many bytes each saves, wherever they are: in the
+/// track, in its loops' bodies and in the macros chosen before (a macro's body can use macros, and be used by them),
+/// never across the loop point or a loop's break. SiON expands a macro where it is defined, so a letter is free
+/// again once nothing still to be defined uses its macro: at most 26 are in use at once (`letters`). Returns the
+/// macros' bodies (a macro left with one use is put back in its place).
+fn macros(seq: &mut Vec<Item>, txt: &dyn Fn(usize) -> String) -> Vec<Vec<Item>> {
+    let mut defs: Vec<Vec<Item>> = vec![];
+    let width = |it: &Item| -> usize { item_lines(it, txt, &|_| "A".into()).iter().map(|l| l.len() + 1).sum() };
+    let mut widths: HashMap<u64, usize> = HashMap::new();
+    let mut want = vec![];
+    if cfg!(debug_assertions) { flatten(seq, &defs, &mut want) }
+    let check = |seq: &Vec<Item>, defs: &Vec<Vec<Item>>, what: &str| if !want.is_empty() {
+        let mut got = vec![];
+        flatten(seq, defs, &mut got);
+        assert!(got == want, "macros: {what} changed the music");
+    };
+    loop {
+        // Every run (up to 32 items) and where it is.
+        let ps = places(seq, &defs);
+        let mut runs: HashMap<u64, (Vec<(usize, usize)>, usize, usize)> = HashMap::new();
+        for (pi, p) in ps.iter().enumerate() {
+            let (s, brk) = at(seq, &mut defs, p);
+            let s = s.clone();
+            let keys: Vec<u64> = s.iter().map(Item::key).collect();
+            let ws: Vec<usize> = s.iter().zip(&keys).map(|(it, k)| *widths.entry(*k).or_insert_with(|| width(it))).collect();
+            for a in 0..s.len() {
+                let (mut k, mut w) = (0x9e37_79b9_7f4a_7c15u64, 0);
+                for b in a..s.len().min(a + 32) {
+                    if matches!(s[b], Item::Dollar) || (b > a && brk == Some(b)) { break }
+                    k = (k.rotate_left(7) ^ keys[b]).wrapping_mul(0x2545_f491_4f6c_dd1d);
+                    w += ws[b];
+                    runs.entry(k).or_insert((vec![], b + 1 - a, w)).0.push((pi, a));
+                }
+            }
+        }
+        // The run that saves the most: each use its width, less a line for the letter, less one copy and the
+        // definition's `#A=` and `;`.
+        let mut best: Option<(i64, u64, usize, Vec<(usize, usize)>)> = None;
+        for (k, (found, len, w)) in &runs {
+            if *w < 13 { continue }
+            let mut uses: Vec<(usize, usize)> = vec![];
+            for &(pi, a) in found { if uses.last().is_none_or(|&(q, b)| q != pi || a >= b + len) { uses.push((pi, a)) } }
+            let n = uses.len() as i64;
+            let saving = n * *w as i64 - (*w as i64 + 4) - 2 * n;
+            if n >= 2 && saving >= 8 && best.as_ref().is_none_or(|b| saving > b.0 || (saving == b.0 && *k < b.1)) { best = Some((saving, *k, *len, uses)) }
+        }
+        let Some((_, _, len, uses)) = best else { break };
+        let (before_seq, before_defs) = (seq.clone(), defs.clone());
+        let m = defs.len();
+        let body = { let (s, _) = at(seq, &mut defs, &ps[uses[0].0]); s[uses[0].1..uses[0].1 + len].to_vec() };
+        defs.push(body);
+        // (From the last, so the places found stay where they are; a loop's break after the run moves back with it.)
+        for &(pi, a) in uses.iter().rev() {
+            let p = &ps[pi];
+            at(seq, &mut defs, p).0.splice(a..a + len, [Item::Mac(m)]);
+            if let Some((&k, parent)) = p.path.split_last() {
+                let q = Place { mac: p.mac, path: parent.to_vec() };
+                if let Item::Loop { brk: Some(b), .. } = &mut at(seq, &mut defs, &q).0[k] { if *b > a { *b -= len - 1 } }
+            }
+        }
+        check(seq, &defs, "a macro");
+        if letters(seq, &defs).is_none() { (*seq, defs) = (before_seq, before_defs); break }
+    }
+    // A macro that is only another macro (`#C=A`) is that macro.
+    fn rename(s: &mut [Item], from: usize, to: usize) { for it in s { match it { Item::Mac(m) if *m == from => *m = to, Item::Loop { body, .. } => rename(body, from, to), _ => {} } } }
+    while let Some(m) = (0..defs.len()).find(|&m| matches!(defs[m][..], [Item::Mac(_)])) {
+        let Item::Mac(to) = defs[m][0] else { unreachable!() };
+        defs[m].clear();
+        rename(seq, m, to);
+        for d in defs.iter_mut() { rename(d, m, to) }
+    }
+    // A macro used once (its uses taken into a longer one) goes back where it is used.
+    loop {
+        let mut count = vec![0usize; defs.len()];
+        for s in std::iter::once(&*seq).chain(&defs) { each_mac(s, &mut |m| count[m] += 1) }
+        let Some(m) = (0..defs.len()).find(|&m| count[m] == 1) else { break };
+        let body = std::mem::take(&mut defs[m]);
+        fn inline(s: &mut Vec<Item>, m: usize, body: &[Item]) -> bool {
+            for k in 0..s.len() {
+                match &mut s[k] {
+                    Item::Mac(x) if *x == m => { s.splice(k..k + 1, body.iter().cloned()); return true }
+                    Item::Loop { body: b, brk, .. } => {
+                        // (A loop's break after it moves on with it.)
+                        let pos = b.iter().position(|it| matches!(it, Item::Mac(x) if *x == m));
+                        if let Some(p) = pos { if let Some(br) = brk { if *br > p { *br += body.len() - 1 } } }
+                        if inline(b, m, body) { return true }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        if !inline(seq, m, &body) { for d in defs.iter_mut() { if inline(d, m, &body) { break } } }
+        check(seq, &defs, "putting a macro back");
+    }
+    defs
+}
 
 /// Repeats of section sequences (by text id) as loops, longest coverage first, never across the loop point.
 fn structure(ids: &[usize], lp: Option<usize>) -> Vec<Item> {
@@ -306,7 +522,7 @@ fn structure(ids: &[usize], lp: Option<usize>) -> Vec<Item> {
         }
         match best {
             Some((p, k, m, cov)) if cov > p => {
-                let body = ids[i..i + p].to_vec();
+                let body = ids[i..i + p].iter().map(|&x| Item::One(x)).collect();
                 if m > 0 { out.push(Item::Loop { body, brk: Some(m), n: k + 1 }) } else { out.push(Item::Loop { body, brk: None, n: k }) }
                 i += cov;
             }
@@ -387,10 +603,10 @@ pub fn write(title: &str, header: &[String], tracks: &[(String, &[Tok])], sectio
         let w = Writer { lens, l, names };
         // Sections by text and the tone they start with: equal, the same music.
         let mut held = false;
-        let keys: Vec<(String, String)> = pieces.iter().map(|p| {
+        let keys: Vec<(String, String)> = pieces.iter().enumerate().map(|(i, p)| {
             let tone: String = TONE.iter().filter_map(|k| st.0.get(k).cloned()).collect::<Vec<_>>().join("\0");
             let text;
-            (text, held) = w.piece(p, &mut st, &restate, held);
+            (text, held) = w.piece(p, &mut st, &restate, held, lpi == Some(i));
             (text, tone)
         }).collect();
         let mut uniq_k: Vec<&(String, String)> = vec![];
@@ -399,45 +615,22 @@ pub fn write(title: &str, header: &[String], tracks: &[(String, &[Tok])], sectio
         let mut items = vec![];
         let (pre, post) = ids.split_at(lpi.unwrap_or(ids.len()));
         items.extend(structure(pre, None));
-        let mark = items.len();
+        if lpi.is_some() { items.push(Item::Dollar) }
         items.extend(structure(post, None));
-        // Sections heard in more than one place (outside a single loop) become macros.
-        let mut uses = vec![0usize; uniq.len()];
-        for it in &items {
-            match it { Item::One(i) => uses[*i] += 1, Item::Loop { body, .. } => for i in body { uses[*i] += 1 } }
-        }
-        let mut letter: HashMap<usize, char> = HashMap::new();
+        // Repeated sections, and runs of them, as macros.
+        let txt = |i: usize| uniq[i].to_string();
+        let bodies = macros(&mut items, &txt);
+        let (order, letter) = letters(&items, &bodies).expect("macros chosen to fit 26 letters");
         let mut defs = String::new();
-        for it in &items {
-            let ids: Vec<usize> = match it { Item::One(i) => vec![*i], Item::Loop { body, .. } => body.clone() };
-            for i in ids {
-                if uses[i] > 1 && uniq[i].len() >= 12 && !letter.contains_key(&i) && letter.len() < 26 {
-                    let c = (b'A' + letter.len() as u8) as char;
-                    letter.insert(i, c);
-                    defs += &format!("#{c}={};\n", uniq[i]);
-                }
-            }
+        let name = |m: usize| letter[m].to_string();
+        for &m in &order {
+            let body: Vec<String> = bodies[m].iter().flat_map(|it| item_lines(it, &txt, &name)).collect();
+            defs += &format!("#{}={};\n", letter[m], body.join("\n"));
         }
-        let txt = |i: usize| letter.get(&i).map_or(uniq[i].to_string(), |c| c.to_string());
         out += &format!("\n// {label}\n{defs}");
         let mut lines = vec![];
         if !init.is_empty() { lines.push(init) }
-        for (j, it) in items.iter().enumerate() {
-            if j == mark && lpi.is_some() { lines.push("$".into()) }
-            match it {
-                Item::One(i) => lines.push(txt(*i)),
-                Item::Loop { body, brk, n } => {
-                    let parts: Vec<String> = body.iter().enumerate().map(|(k, &i)| format!("{}{}", if *brk == Some(k) { "| " } else { "" }, txt(i))).collect();
-                    let one = parts.join(" ");
-                    if one.len() <= 72 { lines.push(format!("[{one}]{}", if *n == 2 { String::new() } else { n.to_string() })) } else {
-                        lines.push(format!("[{}", parts[0]));
-                        for p in &parts[1..] { lines.push(format!(" {p}")) }
-                        lines.push(format!("]{}", if *n == 2 { String::new() } else { n.to_string() }));
-                    }
-                }
-            }
-        }
-        if lpi.is_some() && mark == items.len() { lines.push("$".into()) }
+        for it in &items { lines.extend(item_lines(it, &txt, &name)) }
         out += &lines.join("\n");
         out += ";\n";
     }

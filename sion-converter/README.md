@@ -129,7 +129,10 @@ $
   (A line that starts partway into a note, or with a rest, restates the volume just before its first key-on: set
   while a note or its release is still sounding, it would set it there, where a volume table may have taken it.)
 - Patterns that follow each other again are loops (`[A B]`, `[A B|C]3`); a pattern heard again elsewhere is a
-  macro, defined just before its track. Within a line: one default length per track, relative octaves, a space
+  macro, defined just before its track, and so is a run of them that comes back (a verse: `#C=A
+  B;`), chosen one at a time by the bytes each saves, in the track, in its loops and in the macros before it (a
+  macro can use macros). SiON expands a macro where it is defined, so once nothing still to be defined uses one its
+  letter is free again: at most 26 are in use at once, not 26 in all. Within a line: one default length per track, relative octaves, a space
   per beat, short repeated figures as loops, black keys as flats in flat keys.
 - Volume and pan are taken once per row (slides and envelopes become steps per row), volume in 16 steps, and
   detune in whole 1/64 semitones. Notes are whole rows: a one-shot sample that plays out lasts to the end of
@@ -248,7 +251,14 @@ Levels and timbres are checked against libvgm (the vgmrips player) on test tones
   SiON pans at constant power (0.71 per side in the centre), so one-sided notes are written 3 dB down.
 - Noise that shifts faster than the output rate (SN76489, AY-3-8910 and Game Boy noise) keeps only its share of
   power below 22 kHz, as the systems' output filters leave it (the Mega Drive's fastest noise: 37%, -4.3 dB);
-  SiON's noise would put all of its power in band.
+  SiON's noise would put all of its power in band. The NES noise is as loud, period by period, as libgme plays
+  it (measured, long and short mode: the fastest period 12.6 / 15.6 dB down), and so is the Game Boy's, whose
+  slowest rates SiON's noise can't reach (only their level can follow). NES noise notes start a little way into
+  SiON's noise table (`@ph28`): it starts from a shift register of 1, a run of the same bit that would be silence
+  for tens of milliseconds at the lower rates.
+- NES and Game Boy songs have the output's high-pass that players give them (libgme: one pole at 55 and 110 Hz,
+  from its "bass" setting) as a master effect, SiON's `hf` biquad set wide so it falls as one pole does
+  (`#EFFECT0{hf18,3.7}`, `{hf19,5.2}`: within 0.05 dB of it from 30 Hz up): low notes lose as much of their level.
 - FM feedback: the chips feed S1 the sum of its last two outputs, SiON the last one alone, so the chips' level
   is written one higher (1..7 → 2..8) and the file asks for the chips' kind of loop with `#FBMODE{chip}` (below).
   Without it (in SiON itself), deep feedback on a loud operator turns to noise sooner than on the chip.
@@ -356,9 +366,16 @@ lengths, so the converter works out where each one ends:
   only after many times through the music), the shorter loop is just as exact and is taken.
 - Otherwise (drivers that count frames), the frames' writes repeat to the end, at least twice, with a loop of at
   least a second: the song loops there.
+- Otherwise the channels' registers nearly repeat: a tempo that counts in fractions of a frame plays each time
+  round a frame early or late here and there, so the writes would only repeat after many times round the music.
+  Each channel (4 registers) is compared on its own, a frame matching any of the three around it a period
+  earlier, over the later half of the song: the best period (at least 95% matching), or the shortest whole
+  fraction of it that matches at least 93% and within 4% of it; the loop starts where a period's worth of
+  frames has hardly any (1%) that don't match. (Mega Man 3's driver: 8 of its songs loop this way.)
 - The same writes every frame to the end, for a second or more: the song has stopped (or holds its last chord)
   and ends there. A loop that is silent is the same: the song ends with its last sound.
-- Otherwise the NSFE's track time (plus fade) when it gives one, or the first 10 minutes (with a note).
+- Otherwise the NSFE's track time (plus fade) when it gives one, or the first 10 minutes (with a note). (The
+  song is played on past an NSFE's track time to look for its loop: the time is often one pass and a bit.)
 
 DPCM samples are read from the program's memory as it is banked when each one starts. The DMC level starts at
 0, as on the console, and a driver setting it now and then (`$4011`, a few writes: a DC step) isn't a sample: the
@@ -470,7 +487,8 @@ keyed on as it loads, as SPC players do (most snapshots are taken as a song star
   -24 dB). SiON's rates are 19% apart: where some rate comes more than 3% closer for it, the tone also sets the
   envelope clock (`@clock`, percent). SiON's rates rise with the key (`kc >> 5`), so each note's are taken down
   by that at its own key. A key-off releases at the DSP's rate; a driver switching to a falling GAIN is a
-  release at that rate. A note whose envelope the driver changes otherwise as it plays is written with a flat
+  release at that rate. (Those linear falls are matched 40 dB down, where the DSP's has all but reached silence:
+  SiON's falls evenly in decibels, so one matched higher up would still be heard after the DSP's has ended.) A note whose envelope the driver changes otherwise as it plays is written with a flat
   envelope and volume steps.
 - Volume and pan from VOL × MVOL (in decibels, `#VMODE{%v1,1}`); echo as a delay on send 1 (`#EFFECT1{delay}`,
   EDL × 16 ms, the feedback and level from EFB and EVOL against MVOL, through the FIR's gain at 1 kHz), with the
@@ -492,7 +510,11 @@ keyed on as it loads, as SPC players do (most snapshots are taken as a song star
 An SPC holds no song length either: the song loops where the driver's state (RAM, CPU and DSP registers, timer
 settings) comes round to one it was in at an earlier timer tick, or else where its DSP writes repeat, or else
 where its key-ons (voice, sample, pitch) repeat; a state loop that is several times round the music (its tempo
-counter coming back into phase only then) is shortened to the key-ons' loop, from where it starts. The loop
+counter coming back into phase only then) is shortened to the key-ons' loop, from where it starts. A loop found
+from the writes or key-ons alone is checked against what the voices play (every 50 ms, each voice's pitch within
+half a semitone and level within 3 dB, at 95% of the points, a loop later): a note held across its end sounds at
+the start of every pass but the first, and needs no writes, so the loop starts instead at the first key-on from
+which the voices do play the same again (a phrase answered by its held note, Super Mario World's 08). The loop
 point moves on to the next bar line of the music (16 rows from the row the most of the notes' lengths start on),
 so the readable MML's lines are its bars; the loop's first notes, and any held across it, are played again after
 the end, where the loop now runs on. A loop of silence is the song having ended. Otherwise it plays the ID666 tag's time, or

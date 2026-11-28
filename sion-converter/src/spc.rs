@@ -518,14 +518,29 @@ fn play(d: &[u8], warnings: &mut Vec<String>) -> Result<Played, String> {
     // A loop found by the driver's state (or writes) can be several times round the music (its tempo counter or
     // a vibrato coming back into phase only then): if the key-ons repeat sooner within it, from where it starts
     // (or before), loop there. (Not a figure repeated just before its end: the whole loop must repeat.)
+    let grid = pitch_grid(&apu.dsp, &regs);
     if let Some(l) = lp {
         let kons: Vec<&KeyOn> = apu.dsp.keyons.iter().filter(|k| k.t < end).collect();
         let ksig: Vec<u64> = kons.iter().map(|k| k.sig()).collect();
         let kps = kons.len() as f64 / (end as f64 / RATE).max(1.0);
         if let Some((j, p)) = crate::nsf::repeat(&ksig, (kps as usize).max(1))
             .filter(|&(j, p)| j + p < kons.len() && kons[j].t <= l + RATE as u64 / 8 && kons[j + p].t > l && kons[j + p].t - kons[j].t >= 2 * RATE as u64 && kons[j + p].t - kons[j].t < end - l)
+            // (Key-ons alone don't tell a phrase from its answer when the answer moves a held note's pitch.)
+            .filter(|&(j, p)| plays_again(&apu.dsp, &grid, kons[j].t, kons[j + p].t))
         {
             (end, lp) = (kons[j + p].t, Some(kons[j].t));
+        }
+    }
+    // A loop found from the writes or key-ons alone can start before a note held across its end has started the
+    // first time through (its tail sounds at the start of every pass after the first, which needs no writes): the
+    // loop starts instead at the first key-on from which the voices play the same again a loop later.
+    if let (None, Some(l)) = (exact, lp) {
+        let span = end - l;
+        // (`plays_again` is true when the run didn't play far enough to tell.)
+        if !plays_again(&apu.dsp, &grid, l, end) {
+            let mut later: Vec<u64> = apu.dsp.keyons.iter().map(|k| k.t).filter(|&t| t > l && t < end && t + 2 * span <= now).collect();
+            later.dedup();
+            if let Some(t) = later.into_iter().find(|&t| plays_again(&apu.dsp, &grid, t, t + span)) { (end, lp) = (t + span, Some(t)) }
         }
     }
     // A loop found partway into a note: if the key-ons just before it come round the same way at the end, it
@@ -542,6 +557,43 @@ fn play(d: &[u8], warnings: &mut Vec<String>) -> Result<Played, String> {
         }
     }
     Ok(Played { dsp: apu.dsp, regs0: regs, end: end.min(now), lp, tags })
+}
+
+/// The voices' pitch registers every `PITCH_STEP` samples of the song, from the DSP's writes.
+fn pitch_grid(dsp: &Dsp, regs0: &[u8; 128]) -> Vec<[u16; 8]> {
+    let (mut regs, mut w, mut out) = (*regs0, 0, vec![]);
+    for t in (0..dsp.t).step_by(PITCH_STEP as usize) {
+        while w < dsp.writes.len() && dsp.writes[w].0 as u64 <= t { regs[dsp.writes[w].1 as usize & 0x7f] = dsp.writes[w].2; w += 1 }
+        out.push(core::array::from_fn(|v| (u16::from_le_bytes([regs[v * 16 + 2], regs[v * 16 + 3]]) & 0x3fff).max(1)));
+    }
+    out
+}
+const PITCH_STEP: u64 = RATE as u64 / 40;
+
+/// Whether what the voices play from `l` to `end` plays again from `end` on: every 50 ms, each voice either silent
+/// both times, or sounding both times at a pitch within half a semitone and a level within 3 dB (a vibrato that
+/// runs on through the loop moves the pitch a little), at 95% or more of the points where any voice sounds. True
+/// when the run didn't play far enough to tell. (`grid`: `pitch_grid`.)
+fn plays_again(dsp: &Dsp, grid: &[[u16; 8]], l: u64, end: u64) -> bool {
+    let span = end - l;
+    if end + span > dsp.t || span == 0 { return true }
+    let env = |v: usize, t: u64| dsp.envs[v].get((t / 32) as usize).copied().unwrap_or(0) as f64;
+    let pitch = |t: u64| grid.get(((t + PITCH_STEP / 2) / PITCH_STEP) as usize).copied().unwrap_or([1; 8]);
+    let (mut points, mut wrong) = (0usize, 0usize);
+    // (Given up once too many are wrong for it to match even if every other point does.)
+    let most = (span / (RATE as u64 / 20) + 1) as usize * 8;
+    for t in (l..end).step_by(RATE as usize / 20) {
+        if wrong * 20 > most { return false }
+        let (a, b) = (pitch(t), pitch(t + span));
+        for v in 0..8 {
+            let (x, y) = (env(v, t), env(v, t + span));
+            if x < 8.0 && y < 8.0 { continue }
+            points += 1;
+            let same = x >= 8.0 && y >= 8.0 && (a[v] as f64 / b[v] as f64).ln().abs() < 2f64.ln() / 24.0 && (x / y).log10().abs() * 20.0 < 3.0;
+            wrong += !same as usize;
+        }
+    }
+    wrong * 20 <= points
 }
 
 /// How often (seconds of the song) to look for the loop in the driver's writes and key-ons while it plays.
@@ -600,10 +652,12 @@ fn sion_rate(a: f64) -> i32 {
 
 /// SiON steps (`env_inc`'s units; 0: none, infinite: at once) for an exponential fall of one DSP step (-1/256 of
 /// the level) every `p` samples, a linear rise of 1/64 of full scale every `p` (matched at half level: SiON's
-/// attack is a curve), and a linear fall of `step` / 2048 every `p` (matched 20 dB down).
+/// attack is a curve), and a linear fall of `step` / 2048 every `p` (a release: matched 40 dB down, where the
+/// DSP's has all but reached silence: SiON's falls evenly in decibels, so one matched higher up, 20 dB down, would
+/// still be heard tens of milliseconds after the DSP's has ended).
 fn exp_inc(p: u32) -> f64 { if p == 0 { 0.0 } else { 0.2620 / p as f64 } }
 fn rise_inc(p: u32) -> f64 { if p == 0 { 0.0 } else if p == 1 { f64::INFINITY } else { 37.8 / (44.1 * p as f64) } }
-fn fall_inc(p: u32, step: f64) -> f64 { if p == 0 { 0.0 } else { 213.0 / (1842.0 / step * p as f64 * 44100.0 / RATE) } }
+fn fall_inc(p: u32, step: f64) -> f64 { if p == 0 { 0.0 } else { (40.0 / 0.09375) / (2026.5 / step * p as f64 * 44100.0 / RATE) } }
 
 /// The DSP's exponential fall, one step: -1, then -1/256 of the level. (So it falls faster, in decibels, the lower
 /// it is: below 256 it is linear.)

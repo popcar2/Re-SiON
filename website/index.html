@@ -46,9 +46,9 @@ addEventListener("click", (e) => {
     <nav><a href="songs">Songs</a><a href="playground">Playground</a><a href="convert">Convert</a><a href="docs">Docs</a></nav>
   </header>
   <article>
-    <p>Re-SiON is a tiny software synthesizer library (~40kb WASM gzip'd) that plays plaintext Music Macro Language files, providing fantastic quality music and sound effects at negligable file sizes.</p>
+    <p>Re-SiON is a tiny software synthesizer library (~40kb WASM gzip'd) that plays plaintext Music Macro Language files, providing fantastic quality music and sound effects at negligible file sizes.</p>
     <p>This is a Rust re-implementation of <a href="https://github.com/keim/SiON" target="_blank">the SiON library</a>, originally created by keim for Adobe Flash many moons ago.
-    Re-SiON brings it back for the web and desktop platforms via a Rust crate and shared library (.dll/.so)</p>
+    Re-SiON brings it back for the web and desktop platforms via WebAssembly, a Rust crate, and a shared library (.dll/.so).</p>
     <p>This project also comes with <a href="playground">a playground</a> to write and test MML, and <a href="convert">a converter</a> that converts from other tracker formats (e.g. MOD, XM, IT) and retro video game formats (e.g. NSF, VGZ, SPC) to readable MML.</p>
     <p>Give it a listen by selecting an example song below!</p>
     <h2>Example Songs</h2>
@@ -62,7 +62,7 @@ addEventListener("click", (e) => {
   <h2>But why use Re-SiON?</h2>
   <ul>
     <li>It's a tiny, no-dependency library. Perfect for use in small web apps and game engines.</li>
-    <li>MML files are tiny, an entire song fitting in only a few kilobytes!</li>
+    <li>MML files are tiny, an entire song can fit in only a few kilobytes!</li>
     <li>MML files are plaintext, making them easy to edit without an external program.</li>
     <li>The converter translates many different file formats to MML, allowing you to play all your chiptune in one unified player without juggling file formats.</li>
   </ul>

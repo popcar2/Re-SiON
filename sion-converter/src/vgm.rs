@@ -68,8 +68,9 @@ pub(crate) struct Log {
     pub phase: Option<f64>,
     /// The chip whose writes to register 0x2a (port 0) are DAC samples, not the driver's frame.
     pub dac: Option<usize>,
-    /// Mega Drive chips: match libvgm's output with a high shelf.
-    pub shelf: bool,
+    /// Effect units on the master (`#EFFECT0`, in series): the filters that players' output has and SiON's
+    /// hasn't (the Mega Drive's high shelf, the NES's and Game Boy's high-pass).
+    pub master: Vec<&'static str>,
 }
 
 /// A DAC stream (commands 0x90-0x95): bytes from a data bank written to a chip register at a fixed rate.
@@ -264,14 +265,17 @@ pub fn to_score(data: &[u8], exact: bool) -> Result<(Score, Vec<String>), String
 
     let rate = hdr(0x24);
     let log = Log { chips, level, writes, blocks, end, loop_at, period: (10..=300).contains(&rate).then(|| 44100.0 / rate as f64), phase: None,
-        dac: (slot[0x52] != usize::MAX).then_some(slot[0x52]), shelf: sn != 0 || ym2612 != 0 };
+        dac: (slot[0x52] != usize::MAX).then_some(slot[0x52]), 
+        // Mega Drive chips: libvgm's output (resampled from the chips' own rates) is about 3 dB down above 9 kHz
+        // from SiON's, which renders at 44.1 kHz; a high shelf on the master matches it (measured on two songs).
+        master: if sn != 0 || ym2612 != 0 { vec!["hb9000,1,-3"] } else { vec![] } };
     render(log, warnings)
 }
 
 /// Sample every channel of the log's chips once per driver frame and turn the frames (and the samples the chips
 /// played) into a score.
 pub(crate) fn render(log: Log, mut warnings: Vec<String>) -> Result<(Score, Vec<String>), String> {
-    let Log { mut chips, level, writes, blocks, end, loop_at, period, phase, dac, shelf } = log;
+    let Log { mut chips, level, writes, blocks, end, loop_at, period, phase, dac, master } = log;
     // Driver frame rate: the most common gap between bursts of writes, unless the header gives a rate. (Sample
     // data written to the YM2612 DAC isn't the driver's frame.)
     let timing: Vec<&Write> = writes.iter().filter(|w| !(w.reg == 0x2a && w.port == 0 && dac == Some(w.chip as usize)) && w.block.is_none()).collect();
@@ -388,9 +392,7 @@ pub(crate) fn render(log: Log, mut warnings: Vec<String>) -> Result<(Score, Vec<
     // once frames are rounded).
     let lp = loop_at.map(|at| ((((at as f64 - phase) / period - 0.5).floor() + 1.0).max(0.0) as u64 + shift) * sub).filter(|&l| l < end);
     let mut header = defs.header();
-    // Mega Drive chips: libvgm's output (resampled from the chips' own rates) is about 3 dB down above 9 kHz from
-    // SiON's, which renders at 44.1 kHz; a high shelf on the master matches it (measured on two songs).
-    if shelf { header.push("#EFFECT0{hb9000,1,-3}".into()) }
+    if !master.is_empty() { header.push(format!("#EFFECT0{{{}}}", master.join(" "))) }
     Ok((Score { ppq, tempos: vec![(0, bpm)], header, notes, mix: vec![], end, lp, fine, db: !fine, kmilli: false, ..Score::default() }, warnings))
 }
 

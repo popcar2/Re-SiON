@@ -313,6 +313,7 @@ impl Stream {
                     // Detunes of a 64th of a semitone (frequency register rounding) are inaudible.
                     n.k0 = detune(f.pitch, origin, origin);
                     if self.exact { n.ofs = (f.pos * 1000.0).round() / 1000.0 }
+                    if noise_skip(&tone.instr) { n.ofs = 28.0 }
                     cur = Some((n, f.tone, f.amp, f.pan));
                     continue;
                 }
@@ -346,6 +347,12 @@ impl Stream {
 
 /// The key-on phase (`@ph`, `Note::ofs`) that leaves a waveform where it is.
 pub const NO_RESET: f64 = 255.0;
+
+/// The NES noise (`%1@9`, `%1@10`): SiON's noise table restarts at every key-on, from a shift register of 1, whose
+/// first values (and those 1/256 of the way in, still) are long runs of the same bit: silence once the output's
+/// high-pass has taken the DC out, tens of milliseconds at the lower rates, a drum hit that starts late and quiet.
+/// Its notes start 28/256 of the way in instead (`@ph28`), where no run in the first 24 values is longer than 2.
+pub fn noise_skip(instr: &str) -> bool { matches!(instr, "%1@9" | "%1@10") }
 
 /// A wavetable module's tone (`%1@n`, `%4@n`): a key-on restarts its waveform at the key-on phase (`@ph`), and
 /// `@n` swaps the waveform, nothing else.
